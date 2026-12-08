@@ -27,6 +27,9 @@ public class CanvasManager {
     // Cache local de la grille (colorId par pixel)
     private byte[] grid;
 
+    // Pixels reçus en direct pendant un rechargement : le redessin ne les écrase pas.
+    private final RefreshGuard refreshGuard = new RefreshGuard();
+
     // colorId (0-15) → Material, aligné sur la palette serveur (palette.js)
     // 0=#FFFFFF 1=#AAAAAA 2=#888888 3=#000000 4=#884422 5=#FF4444
     // 6=#FF8800 7=#FFFF00 8=#88CC22 9=#00AA00 10=#00AAAA 11=#44AAFF
@@ -137,7 +140,10 @@ public class CanvasManager {
      */
     public void setPixelLocal(int dx, int dz, int colorId) {
         if (!configured || dx < 0 || dx >= width || dz < 0 || dz >= height) return;
-        grid[dz * width + dx] = (byte) colorId;
+        synchronized (refreshGuard) {
+            refreshGuard.touch(dz * width + dx);
+            grid[dz * width + dx] = (byte) colorId;
+        }
         Material mat = COLOR_MATERIALS[Math.min(colorId, COLOR_MATERIALS.length - 1)];
         Bukkit.getScheduler().runTask(plugin, () -> {
             Block block = world.getBlockAt(cornerX + dx, cornerY, cornerZ + dz);
@@ -174,13 +180,33 @@ public class CanvasManager {
     }
 
     /**
+     * À appeler avant de demander /api/grid/window : à partir de là, chaque pixel
+     * reçu en direct est protégé du redessin. Toujours suivi de initGridWindow
+     * ou de abortRefresh.
+     */
+    public void beginRefresh() {
+        refreshGuard.begin();
+    }
+
+    /** La requête de rechargement a échoué : rien ne sera dessiné. */
+    public void abortRefresh() {
+        refreshGuard.end();
+    }
+
+    /**
      * Charge la fenêtre depuis le JSONArray renvoyé par /api/grid/window.
      * Les blocs sont posés par lots (ROWS_PER_TICK lignes/tick) pour éviter le lag.
+     * Les pixels reçus en direct depuis beginRefresh gardent leur valeur : ils sont
+     * plus récents que l'instantané.
      */
     public void initGridWindow(JSONArray windowData) {
-        if (!configured) return;
+        if (!configured) {
+            refreshGuard.end();
+            return;
+        }
         final int ROWS_PER_TICK = 2; // ~width*2 blocs/tick, ajuster selon les perfs
         final int[] currentRow  = {0};
+        final int[] kept        = {0};
 
         new BukkitRunnable() {
             @Override
@@ -191,7 +217,14 @@ public class CanvasManager {
                             int serverRow = (height - 1 - dz);
                         int idx       = serverRow * width + dx;
                         int colorId   = idx < windowData.length() ? windowData.optInt(idx, 0) : 0;
-                        grid[dz * width + dx] = (byte) colorId;
+                        int local     = dz * width + dx;
+                        synchronized (refreshGuard) {
+                            if (refreshGuard.isTouched(local)) {
+                                kept[0]++;
+                                continue;
+                            }
+                            grid[local] = (byte) colorId;
+                        }
                         world.getBlockAt(cornerX + dx, cornerY, cornerZ + dz)
                              .setType(COLOR_MATERIALS[Math.min(colorId, COLOR_MATERIALS.length - 1)], false);
                     }
@@ -199,7 +232,9 @@ public class CanvasManager {
                 currentRow[0] = endRow;
 
                 if (currentRow[0] >= height) {
-                    plugin.getLogger().info("[Canvas] " + (width * height) + " blocs dessinés.");
+                    refreshGuard.end();
+                    plugin.getLogger().info("[Canvas] " + (width * height) + " blocs dessinés"
+                        + (kept[0] > 0 ? ", " + kept[0] + " pixel(s) reçus pendant le rechargement conservés." : "."));
                     cancel();
                 } else if (currentRow[0] % 128 == 0) {
                     plugin.getLogger().info("[Canvas] " + currentRow[0] + "/" + height + " lignes...");
