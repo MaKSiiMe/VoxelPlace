@@ -154,6 +154,9 @@ public class SocketManager {
         int h  = canvasManager.getHeight();
         String url = serverUrl + "/api/grid/window?x=" + ox + "&z=" + oz + "&w=" + w + "&h=" + h;
 
+        // Avant la requête : un pixel reçu à partir d'ici est peut-être absent de
+        // l'instantané, le redessin ne doit pas l'écraser.
+        canvasManager.beginRefresh();
         Bukkit.getScheduler().runTaskAsynchronously(plugin, () -> {
             try {
                 HttpClient client = HttpClient.newBuilder()
@@ -167,6 +170,7 @@ public class SocketManager {
                 JSONObject data = new JSONObject(resp.body());
                 canvasManager.initGridWindow(data.getJSONArray("grid"));
             } catch (Exception e) {
+                canvasManager.abortRefresh();
                 plugin.getLogger().severe("[API] Erreur rechargement grille : " + e.getMessage());
             }
         });
